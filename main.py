@@ -12,6 +12,7 @@ from ragkb.loader import KnowledgeBaseError, SUPPORTED_EXTENSIONS, load_document
 
 DEFAULT_DIR = Path(__file__).resolve().parent / "knowledge_base"
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
+DEFAULT_DEMO = Path(__file__).resolve().parent / "demo" / "questions.json"
 
 
 def print_table(documents):
@@ -136,7 +137,7 @@ def print_hits(query, hits):
 
 
 def load_questions(path):
-    """Тестовые вопросы: список {"question": ..., "expected_document": ...}."""
+    """Тестовые вопросы"""
     path = Path(path)
     if not path.exists():
         raise SystemExit(f"Файл с вопросами не найден: {path}")
@@ -150,7 +151,7 @@ def load_questions(path):
 
 
 def evaluate(retriever, args):
-    """Прогоняет вопросы из файла и смотрит, нашёлся ли ожидаемый документ в top-k."""
+    """Прогоняет вопросы из файла и смотрит, нашёлся ли ожидаемый документ в top-k"""
     questions = load_questions(args.questions)
     print(f"Тестовых вопросов: {len(questions)}. Режим: {args.mode}"
           + (f", alpha={args.alpha}" if args.mode == "hybrid" else "") + f". top-k: {args.top_k}\n")
@@ -183,26 +184,26 @@ def evaluate(retriever, args):
 
 
 def import_generator():
-    """Подключает генерацию ответа (день 5)."""
+    """Подключает генерацию ответа"""
     from ragkb.generator import Generator, GeneratorError
     return Generator, GeneratorError
 
 
 def import_pipeline():
-    """Подключает полный RAG-цикл."""
+    """Подключает полный RAG-цикл"""
     from ragkb.pipeline import RagPipeline
     return RagPipeline
 
 
 def hit_metric(hit):
-    """Оценка фрагмента для печати: близость для semantic, score для hybrid."""
+    """Оценка фрагмента для печати"""
     if hit.mode == "semantic":
         return f"близость {hit.similarity:.3f}"
     return f"score {hit.score:.3f}"
 
 
 def print_sources(answer):
-    """Источники, переданные в контекст, и ссылки, которые модель поставила в ответе."""
+    """Источники, переданные в контекст, и ссылки, которые модель поставила в ответе"""
     if answer.sources:
         print("\nИсточники, переданные в контекст:")
         for i, hit in enumerate(answer.sources, 1):
@@ -219,7 +220,7 @@ def print_sources(answer):
 
 
 def print_answer(answer):
-    """Ответ модели целиком: текст и (для RAG) источники."""
+    """Ответ модели целиком"""
     kind = "с поиском (RAG)" if answer.used_retrieval else "без поиска (только знания модели)"
     print(f"\nВопрос: {answer.question}")
     print(f"Режим: {kind}. Модель: {answer.model}")
@@ -229,7 +230,7 @@ def print_answer(answer):
 
 
 def print_comparison(pipeline, args):
-    """Один вопрос дважды: без поиска и по найденному контексту."""
+    """Один вопрос дважды - без поиска и по найденному контексту"""
     plain = pipeline.ask_without_retrieval(args.compare)
     rag = pipeline.ask(args.compare, top_k=args.top_k, mode=args.mode, alpha=args.alpha,
                        min_similarity=args.min_similarity)
@@ -240,7 +241,7 @@ def print_comparison(pipeline, args):
 
 
 def run_rag_eval(pipeline, args):
-    """Полный цикл RAG на всех тестовых вопросах: ответ, источники, ссылки."""
+    """Полный цикл RAG на всех тестовых вопросах"""
     from ragkb.generator import NO_ANSWER
     questions = load_questions(args.questions)
     print(f"Тестовых вопросов: {len(questions)}. Режим: {args.mode}"
@@ -294,11 +295,7 @@ def run_rag_eval(pipeline, args):
 
 
 def run_quality(pipeline, args):
-    """День 6: качество retrieval на хороших и плохих вопросах.
-
-    Хорошие вопросы: нашли ли нужный документ, сколько шума отсеял порог.
-    Плохие вопросы (ответа в базе нет): отклонил ли контекст порог и отказалась ли модель.
-    """
+    """качество retrieval на хороших и плохих вопросах"""
     from ragkb.generator import NO_ANSWER
     from ragkb.relevance import filter_hits
     good = load_questions(args.questions)
@@ -375,8 +372,69 @@ def run_quality(pipeline, args):
     print(f"Результаты сохранены в {out}")
 
 
+def run_demo(pipeline, args):
+    """demo-вопросы через полный RAG-цикл"""
+    from ragkb.generator import NO_ANSWER
+    questions = load_questions(args.demo_questions)
+    print(f"Demo-вопросов: {len(questions)}. Модель: {pipeline.generator.model}. "
+          f"Режим: {args.mode}" + (f", alpha={args.alpha}" if args.mode == "hybrid" else "")
+          + f". top-k: {args.top_k}. Порог близости: {args.min_similarity}\n")
+    results = []
+    ok_count = 0
+    for number, item in enumerate(questions, 1):
+        question = item["question"]
+        expected = item.get("expected_document")
+        answer = pipeline.ask(question, top_k=args.top_k, mode=args.mode, alpha=args.alpha,
+                              min_similarity=args.min_similarity)
+        refused = answer.text.strip() == NO_ANSWER
+        if expected is None:
+            ok = refused
+            verdict = "честный отказ" if ok else "FAIL: ожидался отказ"
+        else:
+            ok = any(h.document_id == expected for h in answer.sources) and bool(answer.cited) and not refused
+            verdict = "ok" if ok else "FAIL"
+        ok_count += ok
+        print("=" * 70)
+        print(f"{number}. {question}")
+        print(f"\nОтвет:\n  {answer.text}")
+        if answer.sources:
+            print("\nКонтекст (фрагменты, переданные модели):")
+            for i, hit in enumerate(answer.sources, 1):
+                print(f"  [{i}] {hit.chunk_id} · {hit.source_name} · {hit_metric(hit)}")
+                print(f"      {hit.preview(120)}")
+        if answer.weak_sources:
+            dropped = ", ".join(f"[{h.chunk_id}] {h.similarity:.3f}" for h in answer.weak_sources)
+            print(f"\nОтсеяно порогом (шум): {dropped}")
+        cited = ", ".join(f"[{c}]" for c in answer.cited)
+        print(f"Ссылки в ответе: {cited if cited else 'нет'}")
+        print(f"Проверка: {verdict}")
+        results.append({
+            "question": question,
+            "expected_document": expected,
+            "answer": answer.text,
+            "cited": list(answer.cited),
+            "verdict": verdict,
+            "sources": [
+                {"chunk_id": h.chunk_id, "source_name": h.source_name, "document_id": h.document_id,
+                 "similarity": h.similarity, "score": h.score, "text": h.text}
+                for h in answer.sources
+            ],
+            "weak_sources": [h.chunk_id for h in answer.weak_sources],
+            "model": answer.model,
+        })
+    print("=" * 70)
+    print(f"Demo пройдено: {ok_count} из {len(results)}")
+    out = RESULTS_DIR / "demo.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps({
+        "model": pipeline.generator.model, "top_k": args.top_k, "mode": args.mode,
+        "alpha": args.alpha, "min_similarity": args.min_similarity, "results": results,
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"Результаты сохранены в {out}")
+
+
 def print_chunks_of_document(document, chunks):
-    """Несколько фрагментов документа с метаданными — чтобы видеть, что попадает в поиск."""
+    """Несколько фрагментов документа с метаданными"""
     print(f"Документ {document.doc_id} — «{document.title}»")
     print(f"Чанков: {len(chunks)}\n")
     for chunk in chunks:
@@ -390,7 +448,7 @@ def print_chunks_of_document(document, chunks):
 
 
 def find_by_prefix(documents, prefix):
-    """Ищет документ по началу имени файла: --show 03 найдёт 03_возврат_средств."""
+    """Ищет документ по началу имени файла"""
     matches = [d for d in documents if d.doc_id.startswith(prefix) or d.source.name.startswith(prefix)]
     if not matches:
         raise SystemExit(f"Документ с началом «{prefix}» не найден. Доступны: "
@@ -433,6 +491,8 @@ def main():
     parser.add_argument("--quality", action="store_true", help="оценка качества retrieval и отказов на плохих вопросах")
     parser.add_argument("--unanswerable", default=str(Path(__file__).resolve().parent / "eval" / "unanswerable.json"),
                         help="файл с вопросами, на которые база знаний отвечать не должна")
+    parser.add_argument("--demo", action="store_true", help="demo-вопросы: ответы, контекст и источники")
+    parser.add_argument("--demo-questions", default=str(DEFAULT_DEMO), help="файл с demo-вопросами")
     args = parser.parse_args()
 
     try:
@@ -443,14 +503,14 @@ def main():
     print(f"База знаний: {Path(args.dir).resolve()}")
     print(f"Найдено документов: {len(documents)} (расширения: {', '.join(args.ext)})\n")
 
-    if args.ask or args.compare or args.rag_eval or args.quality:
+    if args.ask or args.compare or args.rag_eval or args.quality or args.demo:
         Embedder, EmbeddingError, StoreError, VectorStore = import_stack()
         Retriever, RetrievalError = import_retriever()
         Generator, GeneratorError = import_generator()
         RagPipeline = import_pipeline()
         try:
             generator = Generator(model=args.llm_model)
-            if args.ask and args.no_retrieval and not (args.compare or args.rag_eval or args.quality):
+            if args.ask and args.no_retrieval and not (args.compare or args.rag_eval or args.quality or args.demo):
                 print_answer(generator.answer_without_context(args.ask))
             else:
                 retriever = Retriever(store=VectorStore(url=args.weaviate_url), embedder=Embedder(model=args.embedding_model))
@@ -465,6 +525,8 @@ def main():
                         run_rag_eval(pipeline, args)
                     if args.quality:
                         run_quality(pipeline, args)
+                    if args.demo:
+                        run_demo(pipeline, args)
                 finally:
                     pipeline.close()
         except (StoreError, EmbeddingError, RetrievalError, GeneratorError) as e:
